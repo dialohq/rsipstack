@@ -10,6 +10,139 @@ use std::time::Duration;
 use tokio::{select, sync::mpsc::unbounded_channel, time::sleep};
 use tracing::info;
 
+// Exercise the actual UDP transport, endpoint timer dispatch, and caller-facing
+// receive API. Do not inject timer events: that would miss scheduling regressions.
+async fn assert_client_timeout(
+    method: rsip::Method,
+    provisional: Option<rsip::StatusCode>,
+) -> Result<()> {
+    use crate::transaction::{endpoint::EndpointOption, EndpointBuilder, TransactionState};
+    use crate::transport::TransportLayer;
+    use tokio::net::UdpSocket;
+    use tokio_util::sync::CancellationToken;
+
+    let token = CancellationToken::new();
+    let transport = TransportLayer::new(token.child_token());
+    let connection =
+        UdpConnection::create_connection("127.0.0.1:0".parse()?, None, Some(token.child_token()))
+            .await?;
+    transport.add_transport(connection.into());
+    let endpoint = EndpointBuilder::new()
+        .with_cancel_token(token)
+        .with_transport_layer(transport)
+        .with_option(EndpointOption {
+            t1: Duration::from_millis(50),
+            t1x64: Duration::from_millis(200),
+            timerc: Duration::from_millis(400),
+            ..Default::default()
+        })
+        .build();
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let request = rsip::Request {
+        method,
+        uri: format!("sip:bob@{}", peer.local_addr()?).try_into()?,
+        headers: vec![
+            Via::new("SIP/2.0/UDP 127.0.0.1;branch=z9hG4bKtimer-timeout").into(),
+            CSeq::new(format!("1 {}", method)).into(),
+            From::new("Alice <sip:alice@localhost>;tag=timer-test").into(),
+            To::new("Bob <sip:bob@localhost>").into(),
+            CallId::new("timer-timeout@localhost").into(),
+            MaxForwards::new("70").into(),
+        ]
+        .into(),
+        version: rsip::Version::V2,
+        body: Default::default(),
+    };
+    let key = TransactionKey::from_request(&request, TransactionRole::Client)?;
+    let mut tx = Transaction::new_client(key.clone(), request, endpoint.inner.clone(), None);
+    let caller = async {
+        tx.send().await?;
+        let mut buf = [0; 4096];
+        let (len, caller_addr) = peer.recv_from(&mut buf).await?;
+        let received = rsip::Request::try_from(std::str::from_utf8(&buf[..len]).unwrap())?;
+        assert_eq!(received.method, method);
+        let started = std::time::Instant::now();
+        if let Some(status) = provisional.clone() {
+            let response = endpoint
+                .inner
+                .make_response(&received, status.clone(), None);
+            peer.send_to(response.to_string().as_bytes(), caller_addr)
+                .await?;
+            let Some(SipMessage::Response(response)) = tx.receive().await else {
+                panic!("caller must receive the provisional response");
+            };
+            assert_eq!(response.status_code, status);
+            assert_eq!(
+                tx.state,
+                if status == rsip::StatusCode::Trying {
+                    TransactionState::Trying
+                } else {
+                    TransactionState::Proceeding
+                }
+            );
+            assert!(tx.timer_a.is_none());
+            if method == rsip::Method::Invite {
+                assert!(tx.timer_b.is_none(), "Timer B must be cancelled");
+                assert!(tx.timer_c.is_some(), "Timer C must be scheduled");
+            } else {
+                assert!(tx.timer_b.is_some());
+                assert!(tx.timer_c.is_none());
+            }
+        }
+        let Some(SipMessage::Response(response)) = tx.receive().await else {
+            panic!("timeout must reach the caller as a response, not just termination");
+        };
+        assert_eq!(response.status_code, rsip::StatusCode::RequestTimeout);
+        assert_eq!(
+            TransactionKey::from_response(&response, TransactionRole::Client)?,
+            key
+        );
+        assert!(tx.is_terminated());
+        assert!(tx.timer_a.is_none());
+        assert!(tx.timer_b.is_none());
+        assert!(tx.timer_c.is_none());
+        assert!(
+            tx.receive().await.is_none(),
+            "timeout must terminate the receive stream"
+        );
+        eprintln!(
+            "caller received 408 and terminated: method={method}, provisional={provisional:?}, elapsed={:?}",
+            started.elapsed()
+        );
+        Ok::<(), crate::Error>(())
+    };
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        select! {
+            result = caller => result,
+            _ = endpoint.serve() => panic!("endpoint stopped before caller received timeout"),
+        }
+    })
+    .await;
+    endpoint.shutdown();
+    result.expect("caller did not receive a 408 before the deadline")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_client_invite_timer_c_after_only_100_trying() -> Result<()> {
+    assert_client_timeout(rsip::Method::Invite, Some(rsip::StatusCode::Trying)).await
+}
+
+#[tokio::test]
+async fn test_client_invite_timer_c_after_ringing() -> Result<()> {
+    assert_client_timeout(rsip::Method::Invite, Some(rsip::StatusCode::Ringing)).await
+}
+
+#[tokio::test]
+async fn test_client_invite_timer_b_without_response() -> Result<()> {
+    assert_client_timeout(rsip::Method::Invite, None).await
+}
+
+#[tokio::test]
+async fn test_client_non_invite_timer_b_after_trying() -> Result<()> {
+    assert_client_timeout(rsip::Method::Register, Some(rsip::StatusCode::Trying)).await
+}
+
 #[tokio::test]
 async fn test_client_transaction() -> Result<()> {
     let endpoint = super::create_test_endpoint(Some("127.0.0.1:0")).await?;

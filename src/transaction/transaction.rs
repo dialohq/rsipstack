@@ -779,7 +779,13 @@ impl Transaction {
                             .timers
                             .timeout(duration, TransactionTimer::TimerA(key, duration));
                         self.timer_a.replace(timer_a);
-                    } else if let TransactionTimer::TimerB(_) = timer {
+                    } else if matches!(timer, TransactionTimer::TimerB(_))
+                        || (matches!(timer, TransactionTimer::TimerC(_))
+                            && self.transaction_type == TransactionType::ClientInvite
+                            && self.state == TransactionState::Trying)
+                    {
+                        // A 100 Trying cancels Timer B and starts Timer C without
+                        // entering Proceeding. Its expiry must still reach the TU.
                         let timeout_response = self.endpoint_inner.make_response(
                             &self.original,
                             rsip::StatusCode::RequestTimeout,

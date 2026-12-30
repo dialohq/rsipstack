@@ -29,6 +29,85 @@ async fn create_test_endpoint() -> crate::Result<crate::transaction::endpoint::E
     Ok(endpoint)
 }
 
+#[tokio::test]
+async fn test_do_invite_returns_timeout_after_only_100_trying() -> crate::Result<()> {
+    use crate::dialog::{dialog_layer::DialogLayer, invitation::InviteOption};
+    use crate::transaction::endpoint::EndpointOption;
+    use std::time::{Duration, Instant};
+
+    let token = CancellationToken::new();
+    let transport = TransportLayer::new(token.child_token());
+    let udp =
+        UdpConnection::create_connection("127.0.0.1:0".parse()?, None, Some(token.child_token()))
+            .await?;
+    let contact = format!("sip:alice@{}", udp.get_addr().addr).try_into()?;
+    transport.add_transport(udp.into());
+    let endpoint = EndpointBuilder::new()
+        .with_cancel_token(token)
+        .with_transport_layer(transport)
+        .with_option(EndpointOption {
+            t1: Duration::from_millis(50),
+            t1x64: Duration::from_millis(200),
+            timerc: Duration::from_millis(400),
+            ..Default::default()
+        })
+        .build();
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let layer = DialogLayer::new(endpoint.inner.clone());
+    let option = InviteOption {
+        caller: "sip:alice@localhost".try_into()?,
+        callee: format!("sip:bob@{}", peer.local_addr()?).try_into()?,
+        contact,
+        ..Default::default()
+    };
+    let (state_sender, mut states) = unbounded_channel();
+    let peer_loop = async {
+        let mut buf = [0; 4096];
+        let (len, caller_addr) = peer.recv_from(&mut buf).await?;
+        let invite = Request::try_from(std::str::from_utf8(&buf[..len]).unwrap())?;
+        assert_eq!(invite.method, rsip::Method::Invite);
+        let trying = endpoint
+            .inner
+            .make_response(&invite, StatusCode::Trying, None);
+        peer.send_to(trying.to_string().as_bytes(), caller_addr)
+            .await?;
+        std::future::pending::<crate::Result<()>>().await
+    };
+    let started = Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            result = layer.do_invite(option, state_sender) => result,
+            result = peer_loop => panic!("peer stopped unexpectedly: {result:?}"),
+            _ = endpoint.serve() => panic!("endpoint stopped unexpectedly"),
+        }
+    })
+    .await;
+    endpoint.shutdown();
+    let (_, response) = result.expect("do_invite hung after receiving only 100 Trying")?;
+    assert_eq!(
+        response.expect("final response").status_code,
+        StatusCode::RequestTimeout
+    );
+    let mut saw_trying = false;
+    let mut saw_timeout = false;
+    while let Ok(state) = states.try_recv() {
+        match state {
+            DialogState::Trying(_) => saw_trying = true,
+            DialogState::Terminated(_, TerminatedReason::UasOther(StatusCode::RequestTimeout)) => {
+                saw_timeout = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_trying, "caller must observe Trying");
+    assert!(saw_timeout, "caller must observe termination with 408");
+    eprintln!(
+        "do_invite returned 408 and emitted Trying -> Terminated(408) after {:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
 fn create_invite_request(from_tag: &str, to_tag: &str, call_id: &str) -> Request {
     Request {
         method: rsip::Method::Invite,
